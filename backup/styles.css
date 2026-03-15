@@ -1,0 +1,182 @@
+body {
+    margin: 0;
+    padding: 0;
+    font-family: 'Courier New', monospace;
+    background: #000;
+}
+
+#map {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 100%;
+}
+
+.airport-marker {
+    background: none !important;
+}
+
+.airport-container {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    transition: all 0.5s ease-out;
+}
+
+.airport-label {
+    background-color: rgba(0, 0, 0, 0.8);
+    color: #00ff00;
+    font-family: 'Courier New', monospace;
+    font-size: 12px;
+    padding: 3px 12px;
+    text-align: center;
+    border: 1px solid #00ff00;
+    box-shadow: 0 0 5px rgba(0, 255, 0, 0.3);
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    z-index: 1000;
+    white-space: nowrap;
+}
+
+.airport-airspace {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%) scale(0);
+    width: 100%;
+    height: 100%;
+    border: 1px solid rgba(0, 255, 0, 0.3);
+    border-radius: 50%;
+    transition: all 0.5s ease-out;
+    animation: none;
+}
+
+.airport-expanded .airport-airspace {
+    transform: translate(-50%, -50%) scale(1);
+    background: radial-gradient(
+        circle at center,
+        rgba(0, 255, 0, 0.1) 0%,
+        rgba(0, 255, 0, 0.05) 50%,
+        rgba(0, 255, 0, 0) 100%
+    );
+    animation: pulse 3s ease-in-out infinite;
+}
+
+@keyframes pulse {
+    0% {
+        transform: translate(-50%, -50%) scale(1);
+        opacity: 0.8;
+    }
+    50% {
+        transform: translate(-50%, -50%) scale(1.1);
+        opacity: 0.4;
+    }
+    100% {
+        transform: translate(-50%, -50%) scale(1);
+        opacity: 0.8;
+    }
+}
+
+.airport-expanded .airport-label {
+    transform: translate(-50%, -50%) scale(1);
+    background: rgba(0, 0, 0, 0.9);
+    border-color: rgba(0, 255, 0, 0.7);
+}
+
+/* Runway end markings */
+.airport-label::before,
+.airport-label::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 8px;
+    background-image: repeating-linear-gradient(
+        90deg,
+        #00ff00 0px,
+        #00ff00 2px,
+        transparent 2px,
+        transparent 4px
+    );
+    opacity: 0.6;
+}
+
+.airport-label::before {
+    left: 2px;
+}
+
+.airport-label::after {
+    right: 2px;
+}
+
+/* Style the zoom controls */
+.leaflet-control-zoom {
+    border: 1px solid #00ff00 !important;
+    background: rgba(0, 0, 0, 0.8) !important;
+    margin: 15px !important;
+}
+
+.leaflet-control-zoom a {
+    color: #00ff00 !important;
+    background: rgba(0, 0, 0, 0.8) !important;
+    border: 1px solid #00ff00 !important;
+}
+
+.leaflet-control-zoom a:hover {
+    background: rgba(0, 255, 0, 0.2) !important;
+}
+
+/* Style popups */
+.leaflet-popup-content-wrapper {
+    background: rgba(0, 0, 0, 0.9);
+    color: #00ff00;
+    border: 1px solid #00ff00;
+    border-radius: 3px;
+    font-family: 'Courier New', monospace;
+}
+
+.leaflet-popup-tip {
+    background: rgba(0, 0, 0, 0.9);
+    border: 1px solid #00ff00;
+}
+
+/* Attribution styling */
+.leaflet-control-attribution {
+    background: rgba(0, 0, 0, 0.8) !important;
+    color: #00ff00 !important;
+}
+
+.leaflet-control-attribution a {
+    color: #00ff00 !important;
+}
+
+/* Updated Runway Label Styles - Aligned with runway direction */
+.runway-label-container {
+    background: none !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    z-index: 600 !important;
+}
+
+.runway-label-text {
+    background-color: rgba(0, 0, 0, 0.8);
+    color: #00ff00;
+    font-family: 'Courier New', monospace;
+    font-weight: bold;
+    font-size: 14px;
+    text-align: center;
+    border: 1px solid #00ff00;
+    border-radius: 2px;
+    padding: 2px 6px;
+    white-space: nowrap;
+    box-sizing: border-box;
+    transform-origin: center center;
+}
+
+/* Hide runway labels when zoomed out */
+.runway-label-text.hidden {
+    display: none;
+}
