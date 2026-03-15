@@ -5,11 +5,10 @@ use std::fs;
 /// constructed in unit tests or loaded from a replay file.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct InputState {
-    pub mouse_pos: (f32, f32),
-    pub wheel_delta: f32,
-    pub left_mouse_down: bool,
-    pub key_r: bool,
     pub key_f12: bool,
+    /// If set, save a screenshot with this name after rendering this frame.
+    #[serde(default)]
+    pub screenshot: Option<String>,
 }
 
 /// Load a replay sequence from a JSON file (array of InputState).
