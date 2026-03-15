@@ -122,6 +122,11 @@ impl GameState {
         for (icao, update) in incoming {
             match self.aircraft.get_mut(&icao) {
                 Some(existing) if !existing.simulated => {
+                    // Snap lerp_from to current rendered position so the new
+                    // lerp starts from wherever the plane visually is right now
+                    let (rlat, rlon, rhdg) = existing.rendered_pos();
+                    existing.lerp_from = Some((rlat, rlon, rhdg));
+                    existing.lerp_t = 0.0;
                     existing.callsign = update.callsign;
                     existing.latitude = update.latitude;
                     existing.longitude = update.longitude;
@@ -140,7 +145,8 @@ impl GameState {
     fn find_clicked(&self, mx: f32, my: f32) -> Option<String> {
         let mut best: Option<(f32, &str)> = None;
         for (icao, ac) in &self.aircraft {
-            let (sx, sy) = self.camera.world_to_screen(ac.latitude, ac.longitude);
+            let (rlat, rlon, _) = ac.rendered_pos();
+            let (sx, sy) = self.camera.world_to_screen(rlat, rlon);
             let dist = ((sx - mx).powi(2) + (sy - my).powi(2)).sqrt();
             if dist < CLICK_RADIUS_PX {
                 if best.map_or(true, |(d, _)| dist < d) {
@@ -324,16 +330,17 @@ impl GameState {
 impl GameState {
     fn draw_aircraft(&self) {
         for (icao, ac) in &self.aircraft {
-            let (x, y) = self.camera.world_to_screen(ac.latitude, ac.longitude);
+            let (rlat, rlon, rhdg) = ac.rendered_pos();
+            let (x, y) = self.camera.world_to_screen(rlat, rlon);
             let selected = self.selected_icao.as_deref() == Some(icao.as_str());
-            self.draw_aircraft_blip(ac, x, y, selected);
+            self.draw_aircraft_blip(ac, x, y, rhdg, selected);
         }
     }
 
-    fn draw_aircraft_blip(&self, ac: &Aircraft, x: f32, y: f32, selected: bool) {
+    fn draw_aircraft_blip(&self, ac: &Aircraft, x: f32, y: f32, heading: f32, selected: bool) {
         let color = if ac.simulated { AMBER } else { PRIMARY };
 
-        let heading_rad = (ac.heading as f32).to_radians();
+        let heading_rad = heading.to_radians();
         let (dx, dy) = (heading_rad.sin(), -heading_rad.cos());
 
         // Velocity vector — 1 minute of flight
@@ -743,6 +750,7 @@ mod tests {
     #[test]
     fn test_dead_reckoning_advances_position() {
         let mut g = make_game();
+        g.aircraft.get_mut("a12300").unwrap().simulated = true;
         let lat_before = g.aircraft["a12300"].latitude;
         // AAL123 heading 180 (south) — latitude should decrease
         g.update(&default_input(), 800.0, 600.0, 1.0);
@@ -764,6 +772,89 @@ mod tests {
         g.cmd_buf = "A15".to_string();
         g.update(&InputState { key_backspace: true, ..Default::default() }, 800.0, 600.0, 0.016);
         assert_eq!(g.cmd_buf, "A1");
+    }
+
+    #[test]
+    fn test_drain_adsb_sets_lerp_from() {
+        let mut g = make_game();
+        let (tx, rx) = std::sync::mpsc::channel();
+        g.adsb_rx = Some(rx);
+
+        let orig_lat = g.aircraft["a12300"].latitude;
+        let update = Aircraft {
+            icao: "a12300".to_string(), callsign: "AAL123".to_string(),
+            latitude: 41.0, longitude: -73.78, heading: 180.0, altitude: 100, speed: 240,
+            ..Default::default()
+        };
+        tx.send(vec![update]).unwrap();
+        g.drain_adsb();
+
+        let ac = &g.aircraft["a12300"];
+        assert_eq!(ac.lerp_t, 0.0, "lerp_t resets to 0 on update");
+        assert_eq!(ac.lerp_from, Some((orig_lat, -73.78, 180.0)), "lerp_from captures pre-update position");
+        assert_eq!(ac.latitude, 41.0, "latitude updated to new ADS-B value");
+    }
+
+    #[test]
+    fn test_live_aircraft_lerp_t_advances() {
+        let mut g = make_game();
+        // AAL123 is live (simulated=false) — advance() should increment lerp_t
+        g.update(&default_input(), 800.0, 600.0, 0.5);
+        assert!((g.aircraft["a12300"].lerp_t - 0.5).abs() < 0.001);
+        // raw position should not change
+        assert_eq!(g.aircraft["a12300"].latitude, 40.95);
+    }
+
+    #[test]
+    fn test_rendered_pos_no_lerp() {
+        let ac = Aircraft {
+            latitude: 40.95, longitude: -73.78, heading: 90.0,
+            lerp_from: None, ..Default::default()
+        };
+        assert_eq!(ac.rendered_pos(), (40.95, -73.78, 90.0));
+    }
+
+    #[test]
+    fn test_rendered_pos_lerp_at_t0() {
+        let ac = Aircraft {
+            latitude: 41.0, longitude: -73.70, heading: 100.0,
+            lerp_from: Some((40.95, -73.78, 80.0)),
+            lerp_t: 0.0,
+            ..Default::default()
+        };
+        let (lat, lon, hdg) = ac.rendered_pos();
+        assert!((lat - 40.95).abs() < 0.0001, "at t=0 should be at lerp_from lat");
+        assert!((lon - (-73.78)).abs() < 0.0001, "at t=0 should be at lerp_from lon");
+        assert!((hdg - 80.0).abs() < 0.01, "at t=0 should be at lerp_from heading");
+    }
+
+    #[test]
+    fn test_rendered_pos_lerp_at_completion() {
+        use crate::radar::LERP_DURATION;
+        let ac = Aircraft {
+            latitude: 41.0, longitude: -73.70, heading: 100.0,
+            lerp_from: Some((40.95, -73.78, 80.0)),
+            lerp_t: LERP_DURATION,
+            ..Default::default()
+        };
+        let (lat, lon, hdg) = ac.rendered_pos();
+        assert!((lat - 41.0).abs() < 0.0001, "at t=LERP_DURATION should be at target lat");
+        assert!((lon - (-73.70)).abs() < 0.0001);
+        assert!((hdg - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_rendered_pos_lerp_midpoint() {
+        use crate::radar::LERP_DURATION;
+        let ac = Aircraft {
+            latitude: 41.0, longitude: -74.0, heading: 90.0,
+            lerp_from: Some((40.0, -74.0, 10.0)),
+            lerp_t: LERP_DURATION / 2.0,
+            ..Default::default()
+        };
+        let (lat, _, hdg) = ac.rendered_pos();
+        assert!((lat - 40.5).abs() < 0.001, "midpoint lerp should be halfway");
+        assert!((hdg - 50.0).abs() < 0.01, "heading lerp midpoint (10→90 = 50 at t=0.5)");
     }
 
     #[test]

@@ -26,23 +26,46 @@ pub struct Aircraft {
     pub cleared_heading: Option<f32>,
     /// Fractional accumulator for smooth altitude changes (not displayed)
     pub climb_acc: f32,
+    /// Start position of the current lerp (lat, lon, heading).
+    /// None = no active lerp, render raw position directly.
+    pub lerp_from: Option<(f64, f64, f32)>,
+    /// Seconds elapsed since the lerp started. Interpolation completes at LERP_DURATION.
+    pub lerp_t: f32,
 }
 
+pub const LERP_DURATION: f32 = 5.0; // matches poll interval
+
 impl Aircraft {
-    /// Advance position by dead-reckoning. Called every frame for all aircraft.
-    /// Simulated aircraft additionally follow cleared heading and altitude.
+    /// Returns the position to render: lerped for live aircraft, raw for simulated.
+    pub fn rendered_pos(&self) -> (f64, f64, f32) {
+        if let Some((from_lat, from_lon, from_hdg)) = self.lerp_from {
+            let t = (self.lerp_t / LERP_DURATION).clamp(0.0, 1.0) as f64;
+            let lat = from_lat + (self.latitude  - from_lat) * t;
+            let lon = from_lon + (self.longitude - from_lon) * t;
+            // Heading lerp with wrap-around
+            let diff = ((self.heading - from_hdg + 540.0) % 360.0) - 180.0;
+            let hdg = (from_hdg + diff * t as f32).rem_euclid(360.0);
+            return (lat, lon, hdg);
+        }
+        (self.latitude, self.longitude, self.heading)
+    }
+
+    /// Advance aircraft state. Live aircraft advance their lerp timer only;
+    /// simulated aircraft dead-reckon position and follow clearances.
     pub fn advance(&mut self, dt: f32) {
-        if self.speed > 0 {
-            let dt64 = dt as f64;
-            let heading_rad = (self.heading as f64).to_radians();
-            let dist_nm = self.speed as f64 / 3600.0 * dt64;
-            let nm_per_deg_lat = 60.0;
-            let nm_per_deg_lon = 60.0 * self.latitude.to_radians().cos();
-            self.latitude  += dist_nm * heading_rad.cos() / nm_per_deg_lat;
-            self.longitude += dist_nm * heading_rad.sin() / nm_per_deg_lon;
+        if !self.simulated {
+            self.lerp_t += dt;
+            return;
         }
 
-        if !self.simulated { return; }
+        // Dead-reckon position
+        if self.speed > 0 {
+            let dist_nm = self.speed as f64 * dt as f64 / 3600.0;
+            let hdg_rad = (self.heading as f64).to_radians();
+            let lat_cos = self.latitude.to_radians().cos().max(1e-9);
+            self.latitude  += dist_nm * hdg_rad.cos() / 60.0;
+            self.longitude += dist_nm * hdg_rad.sin() / (60.0 * lat_cos);
+        }
 
         // Turn toward cleared heading at standard rate (3°/s)
         if let Some(target) = self.cleared_heading {
@@ -76,7 +99,7 @@ mod tests {
     use super::*;
 
     fn make_ac(heading: f32, speed: i32) -> Aircraft {
-        Aircraft { heading, speed, latitude: 40.0, longitude: -74.0, ..Default::default() }
+        Aircraft { heading, speed, latitude: 40.0, longitude: -74.0, simulated: true, ..Default::default() }
     }
 
     #[test]
