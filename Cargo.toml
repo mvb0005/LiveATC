@@ -3,6 +3,14 @@ name = "liveatc"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "liveatc"
+path = "src/main.rs"
+
+[[bin]]
+name = "liveatc-replay"
+path = "src/main.rs"
+
 [dependencies]
 macroquad = "0.4"
 serde = { version = "1.0", features = ["derive"] }
