@@ -54,16 +54,38 @@ Scored at the end of each aircraft's time under your control:
 
 Lower deviation from real ATC + no separation violations = high score.
 
+## Architecture
+
+```
+adsb.lol REST API ──► adsb::spawn_poller (background thread)
+                             │  mpsc channel (Vec<Aircraft> every 5s)
+                             ▼
+                       GameState::drain_adsb()
+                             │
+                             ▼
+                       Macroquad render loop
+```
+
+Services will be split out (with NATS as the message bus) when the Python
+audio/Whisper service is introduced in Phase 2. For Phase 1, everything lives
+in a single binary with an in-process channel.
+
+**Data source:** [adsb.lol](https://api.adsb.lol) — free, no auth, 1 req/sec
+limit. Queried at 5s intervals (matches real ASR-9 radar rotation at JFK).
+Endpoint: `GET /v2/lat/{lat}/lon/{lon}/dist/{nm}`
+
 ## Phased Roadmap
 
 ### Phase 1 — Playable Foundation
-- [ ] Live ADS-B feed via OpenSky Network (polling, no auth required)
-- [ ] Aircraft move on radar in real-time based on live position updates
+- [x] Live ADS-B feed via adsb.lol (5s polling, background thread)
+- [x] Aircraft appear on radar from live position updates
+- [ ] Aircraft move smoothly between updates (dead-reckoning)
 - [ ] Click aircraft to select; issue basic clearances (altitude, heading)
 - [ ] Airspace boundary auto-transfers planes to player control
-- [ ] Simulated aircraft follow clearances (dead-reckoning between ADS-B updates)
+- [ ] Simulated aircraft follow clearances, diverging from live path
 
-### Phase 2 — Frequency Awareness
+### Phase 2 — Service Split + Frequency Awareness
+- [ ] Extract ADS-B poller to standalone Rust service, add NATS message bus
 - [ ] Stream LiveATC.net audio for configured frequencies
 - [ ] Whisper transcription pipeline (near-realtime)
 - [ ] Callsign parser — detect check-ins and readbacks

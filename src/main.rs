@@ -1,3 +1,4 @@
+mod adsb;
 mod airports;
 mod camera;
 mod colors;
@@ -74,11 +75,19 @@ fn gather_input() -> InputState {
     }
 }
 
-fn build_game() -> GameState {
-    let mut g = GameState::new(40.6413, -73.7781);
+const CENTER_LAT: f64 = 40.6413; // JFK
+const CENTER_LON: f64 = -73.7781;
+const ADSB_RANGE_NM: u32 = 40;
+
+fn build_game(live: bool) -> GameState {
+    let mut g = GameState::new(CENTER_LAT, CENTER_LON);
     g.add_airport(sample_data::jfk());
-    g.aircraft = sample_data::sample_aircraft();
     g.waypoints = sample_data::sample_waypoints();
+    if live {
+        g.adsb_rx = Some(adsb::spawn_poller(CENTER_LAT, CENTER_LON, ADSB_RANGE_NM));
+    } else {
+        g.aircraft = sample_data::sample_aircraft();
+    }
     g
 }
 
@@ -94,7 +103,7 @@ async fn main() {
             .unwrap_or_else(|| "replay_output.png".to_string());
 
         let frames = load_replay(replay_file);
-        let mut game = build_game();
+        let mut game = build_game(false); // replay uses sample data
 
         println!("Replaying {} frames from '{}'...", frames.len(), replay_file);
 
@@ -115,8 +124,8 @@ async fn main() {
         std::process::exit(0);
     }
 
-    // Normal interactive mode
-    let mut game = build_game();
+    // Normal interactive mode — live ADS-B feed
+    let mut game = build_game(true);
 
     loop {
         let input = gather_input();

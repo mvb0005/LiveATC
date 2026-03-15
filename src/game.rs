@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::mpsc;
 use macroquad::prelude::*;
 
 use crate::airports::{Airport, Runway};
@@ -14,6 +15,7 @@ pub struct GameState {
     pub airports: HashMap<String, Airport>,
     pub aircraft: Vec<Aircraft>,
     pub waypoints: Vec<Waypoint>,
+    pub adsb_rx: Option<mpsc::Receiver<Vec<Aircraft>>>,
 }
 
 impl GameState {
@@ -23,6 +25,7 @@ impl GameState {
             airports: HashMap::new(),
             aircraft: Vec::new(),
             waypoints: Vec::new(),
+            adsb_rx: None,
         }
     }
 
@@ -32,6 +35,20 @@ impl GameState {
 
     pub fn update(&mut self, _input: &InputState, screen_w: f32, screen_h: f32) {
         self.camera.update_screen(screen_w, screen_h);
+        self.drain_adsb();
+    }
+
+    /// Drain all pending ADS-B updates, keeping only the latest batch.
+    fn drain_adsb(&mut self) {
+        if let Some(rx) = &self.adsb_rx {
+            let mut latest = None;
+            while let Ok(update) = rx.try_recv() {
+                latest = Some(update);
+            }
+            if let Some(aircraft) = latest {
+                self.aircraft = aircraft;
+            }
+        }
     }
 
     pub fn render(&self, screen_w: f32, screen_h: f32) {
