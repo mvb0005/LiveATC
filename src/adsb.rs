@@ -22,19 +22,12 @@ struct RawAircraft {
     flight: Option<String>,
     lat: Option<f64>,
     lon: Option<f64>,
-    /// Can be an integer altitude (feet) or the string "ground"
-    alt_baro: Option<AltBaro>,
+    /// Can be a number (feet), the string "ground", or absent
+    alt_baro: Option<serde_json::Value>,
     /// Ground speed in knots
     gs: Option<f64>,
     /// True track (heading) in degrees
     track: Option<f64>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum AltBaro {
-    Altitude(i32),
-    Ground(()),
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -84,9 +77,9 @@ fn parse_aircraft(ac: RawAircraft) -> Option<Aircraft> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| ac.hex.to_uppercase());
 
-    let altitude = match ac.alt_baro {
-        Some(AltBaro::Altitude(ft)) => ft / 100, // convert feet → flight level hundreds
-        _ => 0,
+    let altitude = match &ac.alt_baro {
+        Some(serde_json::Value::Number(n)) => (n.as_f64().unwrap_or(0.0) / 100.0) as i32,
+        _ => 0, // "ground", null, or absent
     };
 
     Some(Aircraft {
