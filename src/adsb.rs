@@ -90,12 +90,13 @@ fn parse_aircraft(ac: RawAircraft) -> Option<Aircraft> {
     };
 
     Some(Aircraft {
+        icao: ac.hex.to_uppercase(),
         callsign,
         latitude: lat,
         longitude: lon,
         heading: ac.track.unwrap_or(0.0) as f32,
         altitude,
         speed: ac.gs.unwrap_or(0.0) as i32,
-        target_altitude: None,
+        ..Default::default()
     })
 }

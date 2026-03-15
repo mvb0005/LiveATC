@@ -69,9 +69,19 @@ fn screenshot_filename() -> String {
 }
 
 fn gather_input() -> InputState {
+    let mut chars_pressed = Vec::new();
+    while let Some(ch) = get_char_pressed() {
+        chars_pressed.push(ch);
+    }
     InputState {
-        key_f12: is_key_pressed(KeyCode::F12),
-        screenshot: None,
+        key_f12:       is_key_pressed(KeyCode::F12),
+        key_enter:     is_key_pressed(KeyCode::Enter),
+        key_backspace: is_key_pressed(KeyCode::Backspace),
+        key_escape:    is_key_pressed(KeyCode::Escape),
+        mouse_pos:     mouse_position(),
+        mouse_clicked: is_mouse_button_pressed(MouseButton::Left),
+        chars_pressed,
+        screenshot:    None,
     }
 }
 
@@ -86,7 +96,9 @@ fn build_game(live: bool) -> GameState {
     if live {
         g.adsb_rx = Some(adsb::spawn_poller(CENTER_LAT, CENTER_LON, ADSB_RANGE_NM));
     } else {
-        g.aircraft = sample_data::sample_aircraft();
+        for ac in sample_data::sample_aircraft() {
+            g.aircraft.insert(ac.icao.clone(), ac);
+        }
     }
     g
 }
@@ -109,7 +121,7 @@ async fn main() {
 
         for (i, input) in frames.iter().enumerate() {
             clear_background(colors::BG);
-            game.update(input, screen_width(), screen_height());
+            game.update(input, screen_width(), screen_height(), get_frame_time());
             game.render(screen_width(), screen_height());
 
             if let Some(name) = &input.screenshot {
@@ -131,7 +143,7 @@ async fn main() {
         let input = gather_input();
 
         clear_background(colors::BG);
-        game.update(&input, screen_width(), screen_height());
+        game.update(&input, screen_width(), screen_height(), get_frame_time());
         game.render(screen_width(), screen_height());
 
         if input.key_f12 {

@@ -8,14 +8,21 @@ use crate::colors::*;
 use crate::input::InputState;
 use crate::radar::{Aircraft, Waypoint};
 
+const CLICK_RADIUS_PX: f32 = 12.0;
+
 // ─── GameState ────────────────────────────────────────────────────────────────
 
 pub struct GameState {
     pub camera: Camera,
     pub airports: HashMap<String, Airport>,
-    pub aircraft: Vec<Aircraft>,
+    /// Live aircraft keyed by ICAO hex code.
+    pub aircraft: HashMap<String, Aircraft>,
     pub waypoints: Vec<Waypoint>,
     pub adsb_rx: Option<mpsc::Receiver<Vec<Aircraft>>>,
+    /// ICAO of the currently selected aircraft.
+    pub selected_icao: Option<String>,
+    /// Clearance command input buffer (e.g. "A150", "H270").
+    pub cmd_buf: String,
 }
 
 impl GameState {
@@ -23,9 +30,11 @@ impl GameState {
         Self {
             camera: Camera::new(center_lat, center_lon),
             airports: HashMap::new(),
-            aircraft: Vec::new(),
+            aircraft: HashMap::new(),
             waypoints: Vec::new(),
             adsb_rx: None,
+            selected_icao: None,
+            cmd_buf: String::new(),
         }
     }
 
@@ -33,20 +42,39 @@ impl GameState {
         self.airports.insert(airport.id.clone(), airport);
     }
 
-    pub fn update(&mut self, _input: &InputState, screen_w: f32, screen_h: f32) {
+    pub fn update(&mut self, input: &InputState, screen_w: f32, screen_h: f32, dt: f32) {
         self.camera.update_screen(screen_w, screen_h);
         self.drain_adsb();
-    }
 
-    /// Drain all pending ADS-B updates, keeping only the latest batch.
-    fn drain_adsb(&mut self) {
-        if let Some(rx) = &self.adsb_rx {
-            let mut latest = None;
-            while let Ok(update) = rx.try_recv() {
-                latest = Some(update);
+        // Dead-reckon all aircraft every frame
+        for ac in self.aircraft.values_mut() {
+            ac.advance(dt);
+        }
+
+        // Click to select / deselect
+        if input.mouse_clicked {
+            self.selected_icao = self.find_clicked(input.mouse_pos.0, input.mouse_pos.1);
+            self.cmd_buf.clear();
+        }
+
+        // Escape: deselect
+        if input.key_escape {
+            self.selected_icao = None;
+            self.cmd_buf.clear();
+        }
+
+        // Command input (only when an aircraft is selected)
+        if self.selected_icao.is_some() {
+            for &ch in &input.chars_pressed {
+                if ch.is_alphanumeric() {
+                    self.cmd_buf.push(ch);
+                }
             }
-            if let Some(aircraft) = latest {
-                self.aircraft = aircraft;
+            if input.key_backspace {
+                self.cmd_buf.pop();
+            }
+            if input.key_enter {
+                self.commit_command();
             }
         }
     }
@@ -59,6 +87,103 @@ impl GameState {
         self.draw_aircraft();
         self.draw_hud(screen_w, screen_h);
     }
+
+    // ── ADS-B merge ──────────────────────────────────────────────────────────
+
+    /// Drain all pending ADS-B updates, keeping only the latest batch.
+    /// Live aircraft are updated in-place; simulated aircraft are preserved even
+    /// if they've left the feed (player may have vectored them out of range).
+    fn drain_adsb(&mut self) {
+        let Some(rx) = &self.adsb_rx else { return };
+
+        let mut latest: Option<Vec<Aircraft>> = None;
+        while let Ok(batch) = rx.try_recv() {
+            latest = Some(batch);
+        }
+        let Some(batch) = latest else { return };
+
+        let incoming: HashMap<String, Aircraft> = batch
+            .into_iter()
+            .map(|a| (a.icao.clone(), a))
+            .collect();
+
+        // Remove live aircraft that have left the sector
+        self.aircraft.retain(|icao, ac| ac.simulated || incoming.contains_key(icao));
+
+        // Clear selection if the aircraft departed
+        if let Some(sel) = &self.selected_icao {
+            if !self.aircraft.contains_key(sel) {
+                self.selected_icao = None;
+                self.cmd_buf.clear();
+            }
+        }
+
+        // Update existing live aircraft; insert new arrivals
+        for (icao, update) in incoming {
+            match self.aircraft.get_mut(&icao) {
+                Some(existing) if !existing.simulated => {
+                    existing.callsign = update.callsign;
+                    existing.latitude = update.latitude;
+                    existing.longitude = update.longitude;
+                    existing.heading = update.heading;
+                    existing.altitude = update.altitude;
+                    existing.speed = update.speed;
+                }
+                None => { self.aircraft.insert(icao, update); }
+                _ => {} // simulated: ADS-B position updates are ignored
+            }
+        }
+    }
+
+    // ── Selection ────────────────────────────────────────────────────────────
+
+    fn find_clicked(&self, mx: f32, my: f32) -> Option<String> {
+        let mut best: Option<(f32, &str)> = None;
+        for (icao, ac) in &self.aircraft {
+            let (sx, sy) = self.camera.world_to_screen(ac.latitude, ac.longitude);
+            let dist = ((sx - mx).powi(2) + (sy - my).powi(2)).sqrt();
+            if dist < CLICK_RADIUS_PX {
+                if best.map_or(true, |(d, _)| dist < d) {
+                    best = Some((dist, icao));
+                }
+            }
+        }
+        best.map(|(_, icao)| icao.to_string())
+    }
+
+    // ── Clearance commands ───────────────────────────────────────────────────
+
+    /// Parse and apply the current command buffer to the selected aircraft.
+    /// Syntax:
+    ///   A<number>  — altitude clearance in FL (e.g. "A150" = FL150 = 15,000 ft)
+    ///   H<number>  — heading clearance in degrees (e.g. "H270")
+    fn commit_command(&mut self) {
+        let cmd = self.cmd_buf.trim().to_uppercase();
+        self.cmd_buf.clear();
+
+        let icao = match &self.selected_icao {
+            Some(s) => s.clone(),
+            None => return,
+        };
+        let ac = match self.aircraft.get_mut(&icao) {
+            Some(a) => a,
+            None => return,
+        };
+
+        if let Some(rest) = cmd.strip_prefix('A') {
+            if let Ok(alt) = rest.parse::<i32>() {
+                ac.cleared_altitude = Some(alt);
+                ac.simulated = true;
+            }
+        } else if let Some(rest) = cmd.strip_prefix('H') {
+            if let Ok(hdg) = rest.parse::<f32>() {
+                if (0.0..360.0).contains(&hdg) {
+                    ac.cleared_heading = Some(hdg);
+                    ac.simulated = true;
+                }
+            }
+        }
+    }
 }
 
 // ─── North indicator ─────────────────────────────────────────────────────────
@@ -66,12 +191,9 @@ impl GameState {
 impl GameState {
     fn draw_north_indicator(&self, screen_w: f32) {
         let cx = screen_w / 2.0;
-        // Tick line pointing up
         draw_line(cx, 8.0, cx, 22.0, 1.0, DIM);
-        // Arrow head
         draw_line(cx - 4.0, 16.0, cx, 8.0, 1.0, DIM);
         draw_line(cx + 4.0, 16.0, cx, 8.0, 1.0, DIM);
-        // Label
         draw_text("N", cx - 3.0, 34.0, 10.0, DIM);
     }
 }
@@ -79,10 +201,6 @@ impl GameState {
 // ─── Approach paths ──────────────────────────────────────────────────────────
 
 const APPROACH_PATH_NM: f64 = 8.0;
-
-/// Runways are drawn this many times larger than their real physical dimensions.
-/// Positions (centers) remain geographically accurate — only the drawn symbol is scaled up.
-/// This matches standard aviation chart practice where runways are always shown oversized.
 const RUNWAY_VISUAL_SCALE: f64 = 2.5;
 
 impl GameState {
@@ -96,8 +214,6 @@ impl GameState {
 
     fn draw_approach_path(&self, runway: &Runway) {
         let half_len = self.camera.nm_to_px(runway.length_m / 1852.0 / 2.0 * RUNWAY_VISUAL_SCALE);
-
-        // Only render approach paths when zoomed in enough to see the runway clearly
         if half_len < 6.0 { return; }
 
         let (rx, ry) = self.camera.world_to_screen(runway.latitude, runway.longitude);
@@ -130,7 +246,6 @@ impl GameState {
         let (ax, ay) = self.camera.world_to_screen(airport.latitude, airport.longitude);
 
         if !any_visible {
-            // Too far out: small cross marker
             let t = 5.0;
             draw_line(ax - t, ay, ax + t, ay, 1.2, RUNWAY);
             draw_line(ax, ay - t, ax, ay + t, 1.2, RUNWAY);
@@ -140,7 +255,6 @@ impl GameState {
             }
         }
 
-        // Label always visible, offset to avoid sitting on top of geometry
         draw_text(&airport.id, ax + 8.0, ay - 10.0, 11.0, RUNWAY);
     }
 
@@ -149,18 +263,13 @@ impl GameState {
         let half_len = self.camera.nm_to_px(runway.length_m / 1852.0 / 2.0 * RUNWAY_VISUAL_SCALE);
         let unscaled_half = half_len / RUNWAY_VISUAL_SCALE as f32;
 
-        // Too small to render meaningfully
         if half_len < 2.0 { return; }
 
         let rad = (runway.heading as f32).to_radians();
-        let (lx, ly) = (rad.sin(), -rad.cos()); // along runway
-        let (wx, wy) = (rad.cos(),  rad.sin()); // across runway
-
+        let (lx, ly) = (rad.sin(), -rad.cos());
+        let (wx, wy) = (rad.cos(),  rad.sin());
         let half_wid = (self.camera.nm_to_px(runway.width_m / 1852.0 * RUNWAY_VISUAL_SCALE) / 2.0).max(1.5);
 
-        // LOD uses unscaled size: only show rectangle detail when genuinely zoomed in.
-        // At typical terminal view a clean line per runway looks far better than
-        // overlapping rectangle outlines.
         if unscaled_half < 12.0 {
             draw_line(
                 rx - lx * half_len, ry - ly * half_len,
@@ -170,7 +279,6 @@ impl GameState {
             return;
         }
 
-        // Full detail: rectangle outline
         let corners = [
             (rx + lx * half_len - wx * half_wid, ry + ly * half_len - wy * half_wid),
             (rx + lx * half_len + wx * half_wid, ry + ly * half_len + wy * half_wid),
@@ -183,14 +291,12 @@ impl GameState {
             draw_line(x1, y1, x2, y2, 1.2, RUNWAY);
         }
 
-        // Dashed centerline
         draw_dashed_line(
             rx - lx * half_len, ry - ly * half_len,
             rx + lx * half_len, ry + ly * half_len,
             5.0, 0.7, FAINT,
         );
 
-        // Threshold labels on both ends
         let id = &runway.id;
         let (lo_id, hi_id) = id.split_once('/').unwrap_or((id.as_str(), ""));
         let label_offset = half_len * 0.80;
@@ -217,43 +323,46 @@ impl GameState {
 
 impl GameState {
     fn draw_aircraft(&self) {
-        for ac in &self.aircraft {
+        for (icao, ac) in &self.aircraft {
             let (x, y) = self.camera.world_to_screen(ac.latitude, ac.longitude);
-            self.draw_aircraft_blip(ac, x, y);
+            let selected = self.selected_icao.as_deref() == Some(icao.as_str());
+            self.draw_aircraft_blip(ac, x, y, selected);
         }
     }
 
-    fn draw_aircraft_blip(&self, ac: &Aircraft, x: f32, y: f32) {
+    fn draw_aircraft_blip(&self, ac: &Aircraft, x: f32, y: f32, selected: bool) {
+        let color = if ac.simulated { AMBER } else { PRIMARY };
+
         let heading_rad = (ac.heading as f32).to_radians();
         let (dx, dy) = (heading_rad.sin(), -heading_rad.cos());
 
         // Velocity vector — 1 minute of flight
         let vec_px = self.camera.nm_to_px(ac.speed as f64 / 60.0);
-        draw_line(x, y, x + dx * vec_px, y + dy * vec_px, 1.2, PRIMARY);
+        draw_line(x, y, x + dx * vec_px, y + dy * vec_px, 1.2, color);
 
         // Blip
-        draw_circle(x, y, 3.5, PRIMARY);
+        draw_circle(x, y, 3.5, color);
 
-        // Data block: offset right if in left half of screen, left if right half
+        // Selection ring
+        if selected {
+            draw_circle_lines(x, y, 8.0, 1.0, WHITE);
+        }
+
+        // Data block offset: right if in left half of screen
         let flip = if x > self.camera.screen_w / 2.0 { -1.0_f32 } else { 1.0_f32 };
         let (bx, by) = (x + 14.0 * flip, y - 26.0);
 
-        // Leader line
         draw_line(x, y, bx, by + 22.0, 0.7, DIM);
-
-        self.draw_data_block(ac, bx, by, flip < 0.0);
+        self.draw_data_block(ac, bx, by, flip < 0.0, color);
     }
 
-    fn draw_data_block(&self, ac: &Aircraft, x: f32, y: f32, right_align: bool) {
-        let line1 = &ac.callsign;
-        let line2 = format!("{:<3}  {}", ac.altitude, ac.speed);
-
+    fn draw_data_block(&self, ac: &Aircraft, x: f32, y: f32, right_align: bool, color: Color) {
         let offset = if right_align { -60.0_f32 } else { 0.0 };
 
-        draw_text(line1, x + offset, y,        11.0, PRIMARY);
-        draw_text(&line2, x + offset, y + 13.0, 10.0, SECONDARY);
+        draw_text(&ac.callsign, x + offset, y, 11.0, color);
+        draw_text(&format!("{:<3}  {}", ac.altitude, ac.speed), x + offset, y + 13.0, 10.0, SECONDARY);
 
-        if let Some(target) = ac.target_altitude {
+        if let Some(target) = ac.cleared_altitude {
             if target != ac.altitude {
                 let arrow = if target > ac.altitude { "^" } else { "v" };
                 draw_text(&format!("{}{}", arrow, target), x + offset, y + 25.0, 10.0, AMBER);
@@ -283,8 +392,23 @@ impl GameState {
             draw_text(&ids.join(" / "), 14.0, 20.0, 12.0, HUD);
         }
 
-        // Controls hint — bottom left, barely visible
-        draw_text("R reset  F12 screenshot", 14.0, screen_h - 6.0, 9.0, FAINT);
+        // Selected aircraft info — top right
+        if let Some(icao) = &self.selected_icao {
+            if let Some(ac) = self.aircraft.get(icao) {
+                let status = if ac.simulated { "[SIM]" } else { "[LIVE]" };
+                draw_text(&format!("{} {}", ac.callsign, status), screen_w - 120.0, 20.0, 11.0, HUD);
+                draw_text(&format!("ALT {}  HDG {:.0}", ac.altitude, ac.heading), screen_w - 120.0, 34.0, 10.0, SECONDARY);
+                if !self.cmd_buf.is_empty() {
+                    draw_text(&format!("> {}_", self.cmd_buf), screen_w - 120.0, 48.0, 10.0, AMBER);
+                } else {
+                    draw_text("A<fl>  H<hdg>", screen_w - 120.0, 48.0, 9.0, FAINT);
+                }
+            }
+        }
+
+        // Controls hint — bottom left
+        draw_text("click select  A<fl>  H<hdg>  ESC deselect  F12 screenshot",
+            14.0, screen_h - 6.0, 9.0, FAINT);
     }
 }
 
@@ -324,9 +448,6 @@ pub mod sample_data {
     use super::*;
 
     pub fn jfk() -> Airport {
-        // Runway centers are individually positioned using real approximate offsets from
-        // the airport reference point (40.6413, -73.7781).
-        // JFK has two runway complexes: 04/22 (NE-SW, hdg 40°) and 13/31 (SE-NW, hdg 130°)
         Airport {
             id: "KJFK".to_string(),
             name: "John F. Kennedy International".to_string(),
@@ -334,56 +455,20 @@ pub mod sample_data {
             longitude: -73.7781,
             elevation: 4.0,
             runways: vec![
-                // 04L/22R — 14,511 ft (4423m) × 200 ft, southernmost 04/22 runway
-                Runway {
-                    id: "04L/22R".to_string(), length_m: 4423.0, width_m: 61.0, heading: 40.0,
-                    latitude: 40.6328, longitude: -73.7970,
-                },
-                // 04R/22L — 12,079 ft (3681m) × 200 ft, northernmost 04/22 runway
-                Runway {
-                    id: "04R/22L".to_string(), length_m: 3681.0, width_m: 61.0, heading: 40.0,
-                    latitude: 40.6479, longitude: -73.8028,
-                },
-                // 13L/31R — 10,000 ft (3048m) × 150 ft, western 13/31 runway
-                Runway {
-                    id: "13L/31R".to_string(), length_m: 3048.0, width_m: 46.0, heading: 130.0,
-                    latitude: 40.6392, longitude: -73.7872,
-                },
-                // 13R/31L — 8,400 ft (2560m) × 200 ft, eastern 13/31 runway
-                Runway {
-                    id: "13R/31L".to_string(), length_m: 2560.0, width_m: 61.0, heading: 130.0,
-                    latitude: 40.6407, longitude: -73.7713,
-                },
+                Runway { id: "04L/22R".to_string(), length_m: 4423.0, width_m: 61.0, heading: 40.0, latitude: 40.6328, longitude: -73.7970 },
+                Runway { id: "04R/22L".to_string(), length_m: 3681.0, width_m: 61.0, heading: 40.0, latitude: 40.6479, longitude: -73.8028 },
+                Runway { id: "13L/31R".to_string(), length_m: 3048.0, width_m: 46.0, heading: 130.0, latitude: 40.6392, longitude: -73.7872 },
+                Runway { id: "13R/31L".to_string(), length_m: 2560.0, width_m: 61.0, heading: 130.0, latitude: 40.6407, longitude: -73.7713 },
             ],
         }
     }
 
     pub fn sample_aircraft() -> Vec<Aircraft> {
         vec![
-            Aircraft {
-                callsign: "AAL123".to_string(),
-                latitude: 40.95, longitude: -73.78,
-                heading: 180.0, altitude: 110, speed: 240,
-                target_altitude: Some(30),
-            },
-            Aircraft {
-                callsign: "BAW456".to_string(),
-                latitude: 40.38, longitude: -74.15,
-                heading: 50.0, altitude: 80, speed: 210,
-                target_altitude: None,
-            },
-            Aircraft {
-                callsign: "DLH789".to_string(),
-                latitude: 40.64, longitude: -73.38,
-                heading: 90.0, altitude: 150, speed: 290,
-                target_altitude: Some(250),
-            },
-            Aircraft {
-                callsign: "UAL42".to_string(),
-                latitude: 40.30, longitude: -73.50,
-                heading: 320.0, altitude: 60, speed: 180,
-                target_altitude: Some(30),
-            },
+            Aircraft { icao: "a12300".to_string(), callsign: "AAL123".to_string(), latitude: 40.95, longitude: -73.78, heading: 180.0, altitude: 110, speed: 240, cleared_altitude: Some(30), ..Default::default() },
+            Aircraft { icao: "400456".to_string(), callsign: "BAW456".to_string(), latitude: 40.38, longitude: -74.15, heading: 50.0,  altitude: 80,  speed: 210, ..Default::default() },
+            Aircraft { icao: "3c0789".to_string(), callsign: "DLH789".to_string(), latitude: 40.64, longitude: -73.38, heading: 90.0,  altitude: 150, speed: 290, cleared_altitude: Some(250), ..Default::default() },
+            Aircraft { icao: "a54200".to_string(), callsign: "UAL42".to_string(),  latitude: 40.30, longitude: -73.50, heading: 320.0, altitude: 60,  speed: 180, cleared_altitude: Some(30), ..Default::default() },
         ]
     }
 
@@ -404,11 +489,26 @@ pub mod sample_data {
 mod tests {
     use super::*;
 
+    fn make_game() -> GameState {
+        let mut g = GameState::new(40.6413, -73.7781);
+        g.add_airport(sample_data::jfk());
+        for ac in sample_data::sample_aircraft() {
+            g.aircraft.insert(ac.icao.clone(), ac);
+        }
+        g.waypoints = sample_data::sample_waypoints();
+        g.camera.update_screen(800.0, 600.0);
+        g
+    }
+
+    fn default_input() -> InputState { InputState::default() }
+
     #[test]
     fn test_new() {
         let g = GameState::new(40.0, -74.0);
         assert!(g.airports.is_empty());
         assert!(g.aircraft.is_empty());
+        assert!(g.selected_icao.is_none());
+        assert!(g.cmd_buf.is_empty());
     }
 
     #[test]
@@ -419,6 +519,21 @@ mod tests {
     }
 
     #[test]
+    fn test_sample_data() {
+        assert_eq!(sample_data::jfk().runways.len(), 4);
+        assert_eq!(sample_data::sample_aircraft().len(), 4);
+        assert_eq!(sample_data::sample_waypoints().len(), 5);
+    }
+
+    #[test]
+    fn test_aircraft_keyed_by_icao() {
+        let g = make_game();
+        assert!(g.aircraft.contains_key("a12300"));
+        assert!(g.aircraft.contains_key("400456"));
+        assert_eq!(g.aircraft.len(), 4);
+    }
+
+    #[test]
     fn test_nice_round_nm() {
         assert_eq!(nice_round_nm(8.0),  5.0);
         assert_eq!(nice_round_nm(12.0), 10.0);
@@ -426,9 +541,238 @@ mod tests {
     }
 
     #[test]
-    fn test_sample_data() {
-        assert_eq!(sample_data::jfk().runways.len(), 4);
-        assert_eq!(sample_data::sample_aircraft().len(), 4);
-        assert_eq!(sample_data::sample_waypoints().len(), 5);
+    fn test_drain_adsb_updates_live_aircraft() {
+        let mut g = make_game();
+        let (tx, rx) = std::sync::mpsc::channel();
+        g.adsb_rx = Some(rx);
+
+        let update = Aircraft {
+            icao: "a12300".to_string(),
+            callsign: "AAL123".to_string(),
+            latitude: 41.0,  // moved north
+            longitude: -73.78,
+            heading: 180.0, altitude: 100, speed: 240,
+            ..Default::default()
+        };
+        tx.send(vec![update]).unwrap();
+        g.drain_adsb();
+
+        assert_eq!(g.aircraft["a12300"].latitude, 41.0);
+        assert_eq!(g.aircraft["a12300"].altitude, 100);
+    }
+
+    #[test]
+    fn test_drain_adsb_removes_departed_live_aircraft() {
+        let mut g = make_game();
+        let (tx, rx) = std::sync::mpsc::channel();
+        g.adsb_rx = Some(rx);
+
+        // Send batch that doesn't include a12300
+        let remaining: Vec<Aircraft> = sample_data::sample_aircraft()
+            .into_iter()
+            .filter(|a| a.icao != "a12300")
+            .collect();
+        tx.send(remaining).unwrap();
+        g.drain_adsb();
+
+        assert!(!g.aircraft.contains_key("a12300"), "departed aircraft should be removed");
+        assert_eq!(g.aircraft.len(), 3);
+    }
+
+    #[test]
+    fn test_drain_adsb_preserves_simulated_aircraft() {
+        let mut g = make_game();
+        g.aircraft.get_mut("a12300").unwrap().simulated = true;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        g.adsb_rx = Some(rx);
+
+        // Send batch without a12300
+        let remaining: Vec<Aircraft> = sample_data::sample_aircraft()
+            .into_iter()
+            .filter(|a| a.icao != "a12300")
+            .collect();
+        tx.send(remaining).unwrap();
+        g.drain_adsb();
+
+        assert!(g.aircraft.contains_key("a12300"), "simulated aircraft should be preserved");
+    }
+
+    #[test]
+    fn test_drain_adsb_does_not_override_simulated_position() {
+        let mut g = make_game();
+        g.aircraft.get_mut("a12300").unwrap().simulated = true;
+        g.aircraft.get_mut("a12300").unwrap().latitude = 99.0; // player-controlled position
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        g.adsb_rx = Some(rx);
+
+        let update = Aircraft {
+            icao: "a12300".to_string(),
+            latitude: 41.0, // ADS-B says different position
+            ..Default::default()
+        };
+        tx.send(vec![update]).unwrap();
+        g.drain_adsb();
+
+        assert_eq!(g.aircraft["a12300"].latitude, 99.0, "simulated position should not be overridden");
+    }
+
+    #[test]
+    fn test_drain_adsb_inserts_new_aircraft() {
+        let mut g = make_game();
+        let (tx, rx) = std::sync::mpsc::channel();
+        g.adsb_rx = Some(rx);
+
+        let new_ac = Aircraft {
+            icao: "ffffff".to_string(),
+            callsign: "SWA999".to_string(),
+            latitude: 40.8, longitude: -73.9,
+            altitude: 50, speed: 200, heading: 200.0,
+            ..Default::default()
+        };
+        let mut batch = sample_data::sample_aircraft();
+        batch.push(new_ac);
+        tx.send(batch).unwrap();
+        g.drain_adsb();
+
+        assert!(g.aircraft.contains_key("ffffff"), "new aircraft should be inserted");
+        assert_eq!(g.aircraft["ffffff"].callsign, "SWA999");
+    }
+
+    #[test]
+    fn test_drain_adsb_keeps_latest_of_multiple_batches() {
+        let mut g = make_game();
+        let (tx, rx) = std::sync::mpsc::channel();
+        g.adsb_rx = Some(rx);
+
+        let mut batch1 = sample_data::sample_aircraft();
+        batch1[0].altitude = 50;
+        let mut batch2 = sample_data::sample_aircraft();
+        batch2[0].altitude = 80;
+
+        tx.send(batch1).unwrap();
+        tx.send(batch2).unwrap();
+        g.drain_adsb();
+
+        assert_eq!(g.aircraft["a12300"].altitude, 80, "should use latest batch only");
+    }
+
+    #[test]
+    fn test_commit_command_altitude() {
+        let mut g = make_game();
+        g.selected_icao = Some("a12300".to_string());
+        g.cmd_buf = "A80".to_string();
+        g.commit_command();
+
+        assert_eq!(g.aircraft["a12300"].cleared_altitude, Some(80));
+        assert!(g.aircraft["a12300"].simulated);
+        assert!(g.cmd_buf.is_empty());
+    }
+
+    #[test]
+    fn test_commit_command_heading() {
+        let mut g = make_game();
+        g.selected_icao = Some("a12300".to_string());
+        g.cmd_buf = "H270".to_string();
+        g.commit_command();
+
+        assert_eq!(g.aircraft["a12300"].cleared_heading, Some(270.0));
+        assert!(g.aircraft["a12300"].simulated);
+    }
+
+    #[test]
+    fn test_commit_command_invalid_ignored() {
+        let mut g = make_game();
+        g.selected_icao = Some("a12300".to_string());
+        let before_alt = g.aircraft["a12300"].cleared_altitude;
+        g.cmd_buf = "GARBAGE".to_string();
+        g.commit_command();
+
+        assert_eq!(g.aircraft["a12300"].cleared_altitude, before_alt);
+        assert!(!g.aircraft["a12300"].simulated);
+    }
+
+    #[test]
+    fn test_commit_command_heading_out_of_range_ignored() {
+        let mut g = make_game();
+        g.selected_icao = Some("a12300".to_string());
+        g.cmd_buf = "H400".to_string(); // invalid heading
+        g.commit_command();
+
+        assert!(g.aircraft["a12300"].cleared_heading.is_none());
+    }
+
+    #[test]
+    fn test_commit_command_no_selection_is_noop() {
+        let mut g = make_game();
+        g.selected_icao = None;
+        g.cmd_buf = "A150".to_string();
+        g.commit_command(); // should not panic
+        assert!(g.cmd_buf.is_empty());
+    }
+
+    #[test]
+    fn test_find_clicked_hits_blip() {
+        let g = make_game();
+        // AAL123 is at 40.95, -73.78 — find its screen position
+        let (sx, sy) = g.camera.world_to_screen(40.95, -73.78);
+        let hit = g.find_clicked(sx, sy);
+        assert_eq!(hit.as_deref(), Some("a12300"));
+    }
+
+    #[test]
+    fn test_find_clicked_misses_outside_radius() {
+        let g = make_game();
+        let (sx, sy) = g.camera.world_to_screen(40.95, -73.78);
+        // Click 20px away — beyond CLICK_RADIUS_PX (12px)
+        let miss = g.find_clicked(sx + 20.0, sy + 20.0);
+        assert!(miss.is_none());
+    }
+
+    #[test]
+    fn test_selection_cleared_on_escape() {
+        let mut g = make_game();
+        g.selected_icao = Some("a12300".to_string());
+        g.cmd_buf = "A".to_string();
+        g.update(&InputState { key_escape: true, ..Default::default() }, 800.0, 600.0, 0.016);
+        assert!(g.selected_icao.is_none());
+        assert!(g.cmd_buf.is_empty());
+    }
+
+    #[test]
+    fn test_dead_reckoning_advances_position() {
+        let mut g = make_game();
+        let lat_before = g.aircraft["a12300"].latitude;
+        // AAL123 heading 180 (south) — latitude should decrease
+        g.update(&default_input(), 800.0, 600.0, 1.0);
+        assert!(g.aircraft["a12300"].latitude < lat_before);
+    }
+
+    #[test]
+    fn test_cmd_buf_built_from_chars() {
+        let mut g = make_game();
+        g.selected_icao = Some("a12300".to_string());
+        g.update(&InputState { chars_pressed: vec!['A', '8', '0'], ..Default::default() }, 800.0, 600.0, 0.016);
+        assert_eq!(g.cmd_buf, "A80");
+    }
+
+    #[test]
+    fn test_cmd_buf_backspace() {
+        let mut g = make_game();
+        g.selected_icao = Some("a12300".to_string());
+        g.cmd_buf = "A15".to_string();
+        g.update(&InputState { key_backspace: true, ..Default::default() }, 800.0, 600.0, 0.016);
+        assert_eq!(g.cmd_buf, "A1");
+    }
+
+    #[test]
+    fn test_cmd_buf_enter_commits() {
+        let mut g = make_game();
+        g.selected_icao = Some("a12300".to_string());
+        g.cmd_buf = "A80".to_string();
+        g.update(&InputState { key_enter: true, ..Default::default() }, 800.0, 600.0, 0.016);
+        assert_eq!(g.aircraft["a12300"].cleared_altitude, Some(80));
+        assert!(g.cmd_buf.is_empty());
     }
 }
