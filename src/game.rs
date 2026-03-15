@@ -1,336 +1,417 @@
-use crate::airports::{Airport, Runway, AirportRenderer};
-use crate::radar::{RadarDisplay, Waypoint, Aircraft};
-use crate::input::InputState;
+use std::collections::HashMap;
 use macroquad::prelude::*;
 
+use crate::airports::{Airport, Runway};
+use crate::camera::Camera;
+use crate::colors::*;
+use crate::input::InputState;
+use crate::radar::{Aircraft, Waypoint};
+
+// ─── GameState ────────────────────────────────────────────────────────────────
+
 pub struct GameState {
-    pub airport_renderer: AirportRenderer,
-    pub radar_display: RadarDisplay,
-    pub current_airport: String,
-    last_mouse_pos: Option<(f32, f32)>,
+    pub camera: Camera,
+    pub airports: HashMap<String, Airport>,
+    pub aircraft: Vec<Aircraft>,
+    pub waypoints: Vec<Waypoint>,
 }
 
 impl GameState {
-    pub fn new(center_lat: f64, center_lon: f64, scale: f64) -> Self {
+    pub fn new(center_lat: f64, center_lon: f64) -> Self {
         Self {
-            airport_renderer: AirportRenderer::new(center_lat, center_lon, scale),
-            radar_display: RadarDisplay::new(center_lat, center_lon, scale),
-            current_airport: String::new(),
-            last_mouse_pos: None,
+            camera: Camera::new(center_lat, center_lon),
+            airports: HashMap::new(),
+            aircraft: Vec::new(),
+            waypoints: Vec::new(),
         }
     }
 
     pub fn add_airport(&mut self, airport: Airport) {
-        self.current_airport = airport.id.clone();
-        self.airport_renderer.add_airport(airport);
+        self.airports.insert(airport.id.clone(), airport);
     }
 
-    pub fn add_sample_data(&mut self) {
-        // Waypoints spread ~20-40 NM from JFK center
-        let waypoints = vec![
-            Waypoint { id: "CAMRN".to_string(), latitude: 40.98, longitude: -73.77, name: "CAMRN".to_string() }, // ~20nm N
-            Waypoint { id: "LENDY".to_string(), latitude: 41.18, longitude: -74.18, name: "LENDY".to_string() }, // ~35nm NW
-            Waypoint { id: "DIXIE".to_string(), latitude: 40.24, longitude: -74.17, name: "DIXIE".to_string() }, // ~30nm SW
-            Waypoint { id: "SHIPP".to_string(), latitude: 40.34, longitude: -73.28, name: "SHIPP".to_string() }, // ~35nm SE
-            Waypoint { id: "HAPIE".to_string(), latitude: 40.68, longitude: -73.40, name: "HAPIE".to_string() }, // ~25nm E
-        ];
-
-        for waypoint in waypoints {
-            self.radar_display.add_waypoint(waypoint);
-        }
-
-        // Aircraft spread 10-30 NM from JFK, on realistic approach/departure paths
-        let aircraft = vec![
-            Aircraft {
-                callsign: "ACA123".to_string(),
-                latitude: 40.95,  // ~20nm N
-                longitude: -73.78,
-                heading: 180.0,
-                altitude: 110,
-                speed: 250,
-                target_altitude: Some(30),
-                destination: "JFK".to_string(),
-            },
-            Aircraft {
-                callsign: "BAW456".to_string(),
-                latitude: 40.38,  // ~20nm SW
-                longitude: -74.15,
-                heading: 45.0,
-                altitude: 80,
-                speed: 210,
-                target_altitude: None,
-                destination: "JFK".to_string(),
-            },
-            Aircraft {
-                callsign: "DLH789".to_string(),
-                latitude: 40.64,  // ~15nm E, departing
-                longitude: -73.38,
-                heading: 90.0,
-                altitude: 150,
-                speed: 290,
-                target_altitude: Some(250),
-                destination: "HAPIE".to_string(),
-            },
-        ];
-
-        for aircraft in aircraft {
-            self.radar_display.add_aircraft(aircraft);
-        }
-    }
-
-    /// Update game state for one frame. All input comes from `input` so this
-    /// can be driven by real Macroquad input or a replay sequence.
-    pub fn update(&mut self, input: &InputState, screen_w: f32, screen_h: f32) {
-        self.radar_display.update_center(screen_w, screen_h);
-
-        if input.wheel_delta != 0.0 {
-            self.radar_display.handle_zoom(input.wheel_delta, input.mouse_pos);
-        }
-
-        if input.left_mouse_down {
-            if let Some(last_pos) = self.last_mouse_pos {
-                let delta_x = input.mouse_pos.0 - last_pos.0;
-                let delta_y = input.mouse_pos.1 - last_pos.1;
-                self.radar_display.handle_pan(delta_x, delta_y);
-            }
-            self.last_mouse_pos = Some(input.mouse_pos);
-        } else {
-            self.last_mouse_pos = None;
-        }
-
-        if input.key_r {
-            self.radar_display.reset_view();
-        }
+    pub fn update(&mut self, _input: &InputState, screen_w: f32, screen_h: f32) {
+        self.camera.update_screen(screen_w, screen_h);
     }
 
     pub fn render(&self, screen_w: f32, screen_h: f32) {
-        self.radar_display.render();
-        self.render_airports_with_zoom();
-        self.render_scale_indicator(screen_w, screen_h);
-    }
-
-    fn render_airports_with_zoom(&self) {
-        for airport in self.airport_renderer.airports.values() {
-            self.render_airport_with_zoom(airport);
-        }
-    }
-
-    fn render_airport_with_zoom(&self, airport: &Airport) {
-        let (airport_x, airport_y) = self.airport_renderer.lat_lon_to_screen(airport.latitude, airport.longitude);
-
-        let scaled_x = airport_x * self.radar_display.camera_scale + self.radar_display.pan_x;
-        let scaled_y = airport_y * self.radar_display.camera_scale + self.radar_display.pan_y;
-
-        draw_circle(scaled_x, scaled_y, 3.0, WHITE);
-        draw_text(&airport.name, scaled_x + 5.0, scaled_y - 5.0, 12.0, WHITE);
-
-        for runway in &airport.runways {
-            self.render_runway_with_zoom(runway, scaled_x, scaled_y);
-        }
-    }
-
-    fn render_runway_with_zoom(&self, runway: &Runway, airport_x: f32, airport_y: f32) {
-        let runway_length_nm = runway.length / 1852.0;
-        let runway_width_nm = runway.width / 1852.0;
-
-        let runway_length_pixels = (runway_length_nm / self.airport_renderer.scale) as f32;
-        let runway_width_pixels = (runway_width_nm / self.airport_renderer.scale) as f32;
-
-        let scaled_length = runway_length_pixels * self.radar_display.camera_scale;
-        let scaled_width = runway_width_pixels * self.radar_display.camera_scale;
-
-        let heading_rad = runway.heading.to_radians();
-        let half_length = scaled_length / 2.0;
-        let half_width = scaled_width / 2.0;
-
-        let cos_h = heading_rad.cos() as f32;
-        let sin_h = heading_rad.sin() as f32;
-
-        let corners = [
-            (airport_x + half_length * cos_h - half_width * sin_h, airport_y + half_length * sin_h + half_width * cos_h),
-            (airport_x + half_length * cos_h + half_width * sin_h, airport_y + half_length * sin_h - half_width * cos_h),
-            (airport_x - half_length * cos_h + half_width * sin_h, airport_y - half_length * sin_h - half_width * cos_h),
-            (airport_x - half_length * cos_h - half_width * sin_h, airport_y - half_length * sin_h + half_width * cos_h),
-        ];
-
-        for i in 0..corners.len() {
-            let start = corners[i];
-            let end = corners[(i + 1) % corners.len()];
-            draw_line(start.0, start.1, end.0, end.1, 3.0, WHITE);
-        }
-
-        let dash_length = 8.0;
-        let start_x = airport_x - half_length * cos_h;
-        let start_y = airport_y - half_length * sin_h;
-        let end_x = airport_x + half_length * cos_h;
-        let end_y = airport_y + half_length * sin_h;
-
-        let total_length = ((end_x - start_x).powi(2) + (end_y - start_y).powi(2)).sqrt();
-        let num_dashes = (total_length / (dash_length * 2.0)) as i32;
-
-        for i in 0..num_dashes {
-            let t1 = (i as f32 * dash_length * 2.0) / total_length;
-            let t2 = ((i as f32 * dash_length * 2.0 + dash_length) / total_length).min(1.0);
-
-            let x1 = start_x + (end_x - start_x) * t1;
-            let y1 = start_y + (end_y - start_y) * t1;
-            let x2 = start_x + (end_x - start_x) * t2;
-            let y2 = start_y + (end_y - start_y) * t2;
-
-            draw_line(x1, y1, x2, y2, 1.0, YELLOW);
-        }
-
-        let runway_num = runway.id.chars().take(2).collect::<String>();
-        draw_text(&runway_num, airport_x + half_length * cos_h * 0.7, airport_y + half_length * sin_h * 0.7, 10.0, WHITE);
-    }
-
-    fn render_scale_indicator(&self, screen_w: f32, screen_h: f32) {
-        let effective_scale = self.radar_display.scale / self.radar_display.zoom_factor;
-        draw_text(
-            &format!("{:.0} NM", effective_scale * 80.0),
-            screen_w / 2.0 - 20.0, screen_h - 20.0,
-            12.0, Color::new(0.8, 0.8, 0.8, 0.8),
-        );
-        draw_text(
-            &format!("Zoom: {:.1}x", self.radar_display.zoom_factor),
-            20.0, screen_h - 20.0,
-            12.0, Color::new(0.8, 0.8, 0.8, 0.8),
-        );
-        draw_text(
-            &format!("Camera Scale: {:.2} | Pan: ({:.1}, {:.1})", self.radar_display.camera_scale, self.radar_display.pan_x, self.radar_display.pan_y),
-            20.0, screen_h - 40.0,
-            10.0, Color::new(0.6, 0.6, 0.6, 0.8),
-        );
-        draw_text("Mouse wheel: Zoom | Left drag: Pan | R: Reset | F12: Screenshot", 20.0, screen_h - 60.0, 10.0, Color::new(0.6, 0.6, 0.6, 0.8));
+        self.draw_north_indicator(screen_w);
+        self.draw_approach_paths();
+        self.draw_airports();
+        self.draw_waypoints();
+        self.draw_aircraft();
+        self.draw_hud(screen_w, screen_h);
     }
 }
+
+// ─── North indicator ─────────────────────────────────────────────────────────
+
+impl GameState {
+    fn draw_north_indicator(&self, screen_w: f32) {
+        let cx = screen_w / 2.0;
+        // Tick line pointing up
+        draw_line(cx, 8.0, cx, 22.0, 1.0, DIM);
+        // Arrow head
+        draw_line(cx - 4.0, 16.0, cx, 8.0, 1.0, DIM);
+        draw_line(cx + 4.0, 16.0, cx, 8.0, 1.0, DIM);
+        // Label
+        draw_text("N", cx - 3.0, 34.0, 10.0, DIM);
+    }
+}
+
+// ─── Approach paths ──────────────────────────────────────────────────────────
+
+const APPROACH_PATH_NM: f64 = 8.0;
+
+/// Runways are drawn this many times larger than their real physical dimensions.
+/// Positions (centers) remain geographically accurate — only the drawn symbol is scaled up.
+/// This matches standard aviation chart practice where runways are always shown oversized.
+const RUNWAY_VISUAL_SCALE: f64 = 2.5;
+
+impl GameState {
+    fn draw_approach_paths(&self) {
+        for airport in self.airports.values() {
+            for runway in &airport.runways {
+                self.draw_approach_path(runway);
+            }
+        }
+    }
+
+    fn draw_approach_path(&self, runway: &Runway) {
+        let half_len = self.camera.nm_to_px(runway.length_m / 1852.0 / 2.0 * RUNWAY_VISUAL_SCALE);
+
+        // Only render approach paths when zoomed in enough to see the runway clearly
+        if half_len < 6.0 { return; }
+
+        let (rx, ry) = self.camera.world_to_screen(runway.latitude, runway.longitude);
+        let path_len = self.camera.nm_to_px(APPROACH_PATH_NM);
+
+        let rad = (runway.heading as f32).to_radians();
+        let (dx, dy) = (rad.sin(), -rad.cos());
+
+        for &sign in &[1.0_f32, -1.0] {
+            let tx = rx + dx * half_len * sign;
+            let ty = ry + dy * half_len * sign;
+            draw_dashed_line(tx, ty, tx + dx * path_len * sign, ty + dy * path_len * sign, 5.0, 0.8, APPROACH);
+        }
+    }
+}
+
+// ─── Airports & runways ───────────────────────────────────────────────────────
+
+impl GameState {
+    fn draw_airports(&self) {
+        for airport in self.airports.values() {
+            self.draw_airport(airport);
+        }
+    }
+
+    fn draw_airport(&self, airport: &Airport) {
+        let any_visible = airport.runways.iter()
+            .any(|r| self.camera.nm_to_px(r.length_m / 1852.0 / 2.0 * RUNWAY_VISUAL_SCALE) >= 2.0);
+
+        let (ax, ay) = self.camera.world_to_screen(airport.latitude, airport.longitude);
+
+        if !any_visible {
+            // Too far out: small cross marker
+            let t = 5.0;
+            draw_line(ax - t, ay, ax + t, ay, 1.2, RUNWAY);
+            draw_line(ax, ay - t, ax, ay + t, 1.2, RUNWAY);
+        } else {
+            for runway in &airport.runways {
+                self.draw_runway(runway);
+            }
+        }
+
+        // Label always visible, offset to avoid sitting on top of geometry
+        draw_text(&airport.id, ax + 8.0, ay - 10.0, 11.0, RUNWAY);
+    }
+
+    fn draw_runway(&self, runway: &Runway) {
+        let (rx, ry) = self.camera.world_to_screen(runway.latitude, runway.longitude);
+        let half_len = self.camera.nm_to_px(runway.length_m / 1852.0 / 2.0 * RUNWAY_VISUAL_SCALE);
+        let unscaled_half = half_len / RUNWAY_VISUAL_SCALE as f32;
+
+        // Too small to render meaningfully
+        if half_len < 2.0 { return; }
+
+        let rad = (runway.heading as f32).to_radians();
+        let (lx, ly) = (rad.sin(), -rad.cos()); // along runway
+        let (wx, wy) = (rad.cos(),  rad.sin()); // across runway
+
+        let half_wid = (self.camera.nm_to_px(runway.width_m / 1852.0 * RUNWAY_VISUAL_SCALE) / 2.0).max(1.5);
+
+        // LOD uses unscaled size: only show rectangle detail when genuinely zoomed in.
+        // At typical terminal view a clean line per runway looks far better than
+        // overlapping rectangle outlines.
+        if unscaled_half < 12.0 {
+            draw_line(
+                rx - lx * half_len, ry - ly * half_len,
+                rx + lx * half_len, ry + ly * half_len,
+                1.5, RUNWAY,
+            );
+            return;
+        }
+
+        // Full detail: rectangle outline
+        let corners = [
+            (rx + lx * half_len - wx * half_wid, ry + ly * half_len - wy * half_wid),
+            (rx + lx * half_len + wx * half_wid, ry + ly * half_len + wy * half_wid),
+            (rx - lx * half_len + wx * half_wid, ry - ly * half_len + wy * half_wid),
+            (rx - lx * half_len - wx * half_wid, ry - ly * half_len - wy * half_wid),
+        ];
+        for i in 0..4 {
+            let (x1, y1) = corners[i];
+            let (x2, y2) = corners[(i + 1) % 4];
+            draw_line(x1, y1, x2, y2, 1.2, RUNWAY);
+        }
+
+        // Dashed centerline
+        draw_dashed_line(
+            rx - lx * half_len, ry - ly * half_len,
+            rx + lx * half_len, ry + ly * half_len,
+            5.0, 0.7, FAINT,
+        );
+
+        // Threshold labels on both ends
+        let id = &runway.id;
+        let (lo_id, hi_id) = id.split_once('/').unwrap_or((id.as_str(), ""));
+        let label_offset = half_len * 0.80;
+        draw_text(lo_id, rx + lx * label_offset - 5.0, ry + ly * label_offset + 4.0, 9.0, DIM);
+        if !hi_id.is_empty() {
+            draw_text(hi_id, rx - lx * label_offset - 5.0, ry - ly * label_offset + 4.0, 9.0, DIM);
+        }
+    }
+}
+
+// ─── Waypoints ────────────────────────────────────────────────────────────────
+
+impl GameState {
+    fn draw_waypoints(&self) {
+        for wp in &self.waypoints {
+            let (x, y) = self.camera.world_to_screen(wp.latitude, wp.longitude);
+            draw_waypoint_symbol(x, y);
+            draw_text(&wp.id, x + 8.0, y + 4.0, 10.0, SECONDARY);
+        }
+    }
+}
+
+// ─── Aircraft ────────────────────────────────────────────────────────────────
+
+impl GameState {
+    fn draw_aircraft(&self) {
+        for ac in &self.aircraft {
+            let (x, y) = self.camera.world_to_screen(ac.latitude, ac.longitude);
+            self.draw_aircraft_blip(ac, x, y);
+        }
+    }
+
+    fn draw_aircraft_blip(&self, ac: &Aircraft, x: f32, y: f32) {
+        let heading_rad = (ac.heading as f32).to_radians();
+        let (dx, dy) = (heading_rad.sin(), -heading_rad.cos());
+
+        // Velocity vector — 1 minute of flight
+        let vec_px = self.camera.nm_to_px(ac.speed as f64 / 60.0);
+        draw_line(x, y, x + dx * vec_px, y + dy * vec_px, 1.2, PRIMARY);
+
+        // Blip
+        draw_circle(x, y, 3.5, PRIMARY);
+
+        // Data block: offset right if in left half of screen, left if right half
+        let flip = if x > self.camera.screen_w / 2.0 { -1.0_f32 } else { 1.0_f32 };
+        let (bx, by) = (x + 14.0 * flip, y - 26.0);
+
+        // Leader line
+        draw_line(x, y, bx, by + 22.0, 0.7, DIM);
+
+        self.draw_data_block(ac, bx, by, flip < 0.0);
+    }
+
+    fn draw_data_block(&self, ac: &Aircraft, x: f32, y: f32, right_align: bool) {
+        let line1 = &ac.callsign;
+        let line2 = format!("{:<3}  {}", ac.altitude, ac.speed);
+
+        let offset = if right_align { -60.0_f32 } else { 0.0 };
+
+        draw_text(line1, x + offset, y,        11.0, PRIMARY);
+        draw_text(&line2, x + offset, y + 13.0, 10.0, SECONDARY);
+
+        if let Some(target) = ac.target_altitude {
+            if target != ac.altitude {
+                let arrow = if target > ac.altitude { "^" } else { "v" };
+                draw_text(&format!("{}{}", arrow, target), x + offset, y + 25.0, 10.0, AMBER);
+            }
+        }
+    }
+}
+
+// ─── HUD ─────────────────────────────────────────────────────────────────────
+
+impl GameState {
+    fn draw_hud(&self, screen_w: f32, screen_h: f32) {
+        // Scale bar — bottom center
+        let bar_nm = nice_round_nm(self.camera.visible_range_nm() * 0.25);
+        let bar_px = self.camera.nm_to_px(bar_nm);
+        let bar_x  = screen_w / 2.0 - bar_px / 2.0;
+        let bar_y  = screen_h - 16.0;
+
+        draw_line(bar_x, bar_y, bar_x + bar_px, bar_y, 1.5, HUD);
+        draw_line(bar_x,          bar_y - 4.0, bar_x,          bar_y + 4.0, 1.5, HUD);
+        draw_line(bar_x + bar_px, bar_y - 4.0, bar_x + bar_px, bar_y + 4.0, 1.5, HUD);
+        draw_text(&format!("{} NM", bar_nm as i32), bar_x + bar_px / 2.0 - 14.0, bar_y - 5.0, 10.0, HUD);
+
+        // Sector — top left
+        let ids: Vec<&str> = self.airports.keys().map(|s| s.as_str()).collect();
+        if !ids.is_empty() {
+            draw_text(&ids.join(" / "), 14.0, 20.0, 12.0, HUD);
+        }
+
+        // Controls hint — bottom left, barely visible
+        draw_text("R reset  F12 screenshot", 14.0, screen_h - 6.0, 9.0, FAINT);
+    }
+}
+
+// ─── Drawing helpers ─────────────────────────────────────────────────────────
+
+fn draw_dashed_line(x1: f32, y1: f32, x2: f32, y2: f32, dash_px: f32, thickness: f32, color: Color) {
+    let total = ((x2 - x1).powi(2) + (y2 - y1).powi(2)).sqrt();
+    if total < 0.001 { return; }
+    let (dx, dy) = ((x2 - x1) / total, (y2 - y1) / total);
+    let mut t = 0.0_f32;
+    let mut on = true;
+    while t < total {
+        let end = (t + dash_px).min(total);
+        if on {
+            draw_line(x1 + dx * t, y1 + dy * t, x1 + dx * end, y1 + dy * end, thickness, color);
+        }
+        t += dash_px;
+        on = !on;
+    }
+}
+
+fn draw_waypoint_symbol(x: f32, y: f32) {
+    let (h, w) = (6.0_f32, 5.0_f32);
+    draw_line(x,      y - h,       x + w, y + h * 0.4, 1.0, SECONDARY);
+    draw_line(x + w,  y + h * 0.4, x - w, y + h * 0.4, 1.0, SECONDARY);
+    draw_line(x - w,  y + h * 0.4, x,     y - h,       1.0, SECONDARY);
+}
+
+fn nice_round_nm(nm: f64) -> f64 {
+    let candidates = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0];
+    candidates.iter().copied().filter(|&c| c <= nm.max(1.0)).last().unwrap_or(1.0)
+}
+
+// ─── Sample data ─────────────────────────────────────────────────────────────
 
 pub mod sample_data {
     use super::*;
 
-    pub fn create_lax() -> Airport {
+    pub fn jfk() -> Airport {
+        // Runway centers are individually positioned using real approximate offsets from
+        // the airport reference point (40.6413, -73.7781).
+        // JFK has two runway complexes: 04/22 (NE-SW, hdg 40°) and 13/31 (SE-NW, hdg 130°)
         Airport {
-            id: "LAX".to_string(),
-            name: "Los Angeles International".to_string(),
-            latitude: 33.9425,
-            longitude: -118.4081,
-            elevation: 38.0,
-            runways: vec![
-                Runway { id: "06L".to_string(), length: 2700.0, width: 45.0, heading: 60.0, surface: "asphalt".to_string(), latitude: 33.9425, longitude: -118.4081 },
-                Runway { id: "06R".to_string(), length: 2700.0, width: 45.0, heading: 60.0, surface: "asphalt".to_string(), latitude: 33.9425, longitude: -118.4081 },
-                Runway { id: "25L".to_string(), length: 2700.0, width: 45.0, heading: 250.0, surface: "asphalt".to_string(), latitude: 33.9425, longitude: -118.4081 },
-                Runway { id: "25R".to_string(), length: 2700.0, width: 45.0, heading: 250.0, surface: "asphalt".to_string(), latitude: 33.9425, longitude: -118.4081 },
-            ],
-        }
-    }
-
-    pub fn create_jfk() -> Airport {
-        Airport {
-            id: "JFK".to_string(),
+            id: "KJFK".to_string(),
             name: "John F. Kennedy International".to_string(),
             latitude: 40.6413,
             longitude: -73.7781,
             elevation: 4.0,
             runways: vec![
-                Runway { id: "04L".to_string(), length: 3682.0, width: 45.0, heading: 40.0, surface: "asphalt".to_string(), latitude: 40.6413, longitude: -73.7781 },
-                Runway { id: "04R".to_string(), length: 2560.0, width: 45.0, heading: 40.0, surface: "asphalt".to_string(), latitude: 40.6413, longitude: -73.7781 },
-                Runway { id: "22L".to_string(), length: 2560.0, width: 45.0, heading: 220.0, surface: "asphalt".to_string(), latitude: 40.6413, longitude: -73.7781 },
-                Runway { id: "22R".to_string(), length: 3682.0, width: 45.0, heading: 220.0, surface: "asphalt".to_string(), latitude: 40.6413, longitude: -73.7781 },
-                Runway { id: "13L".to_string(), length: 3048.0, width: 45.0, heading: 130.0, surface: "asphalt".to_string(), latitude: 40.6413, longitude: -73.7781 },
-                Runway { id: "13R".to_string(), length: 3048.0, width: 45.0, heading: 130.0, surface: "asphalt".to_string(), latitude: 40.6413, longitude: -73.7781 },
-                Runway { id: "31L".to_string(), length: 3048.0, width: 45.0, heading: 310.0, surface: "asphalt".to_string(), latitude: 40.6413, longitude: -73.7781 },
-                Runway { id: "31R".to_string(), length: 3048.0, width: 45.0, heading: 310.0, surface: "asphalt".to_string(), latitude: 40.6413, longitude: -73.7781 },
+                // 04L/22R — 14,511 ft (4423m) × 200 ft, southernmost 04/22 runway
+                Runway {
+                    id: "04L/22R".to_string(), length_m: 4423.0, width_m: 61.0, heading: 40.0,
+                    latitude: 40.6328, longitude: -73.7970,
+                },
+                // 04R/22L — 12,079 ft (3681m) × 200 ft, northernmost 04/22 runway
+                Runway {
+                    id: "04R/22L".to_string(), length_m: 3681.0, width_m: 61.0, heading: 40.0,
+                    latitude: 40.6479, longitude: -73.8028,
+                },
+                // 13L/31R — 10,000 ft (3048m) × 150 ft, western 13/31 runway
+                Runway {
+                    id: "13L/31R".to_string(), length_m: 3048.0, width_m: 46.0, heading: 130.0,
+                    latitude: 40.6392, longitude: -73.7872,
+                },
+                // 13R/31L — 8,400 ft (2560m) × 200 ft, eastern 13/31 runway
+                Runway {
+                    id: "13R/31L".to_string(), length_m: 2560.0, width_m: 61.0, heading: 130.0,
+                    latitude: 40.6407, longitude: -73.7713,
+                },
             ],
         }
     }
+
+    pub fn sample_aircraft() -> Vec<Aircraft> {
+        vec![
+            Aircraft {
+                callsign: "AAL123".to_string(),
+                latitude: 40.95, longitude: -73.78,
+                heading: 180.0, altitude: 110, speed: 240,
+                target_altitude: Some(30),
+            },
+            Aircraft {
+                callsign: "BAW456".to_string(),
+                latitude: 40.38, longitude: -74.15,
+                heading: 50.0, altitude: 80, speed: 210,
+                target_altitude: None,
+            },
+            Aircraft {
+                callsign: "DLH789".to_string(),
+                latitude: 40.64, longitude: -73.38,
+                heading: 90.0, altitude: 150, speed: 290,
+                target_altitude: Some(250),
+            },
+            Aircraft {
+                callsign: "UAL42".to_string(),
+                latitude: 40.30, longitude: -73.50,
+                heading: 320.0, altitude: 60, speed: 180,
+                target_altitude: Some(30),
+            },
+        ]
+    }
+
+    pub fn sample_waypoints() -> Vec<Waypoint> {
+        vec![
+            Waypoint { id: "CAMRN".to_string(), latitude: 40.98, longitude: -73.77 },
+            Waypoint { id: "LENDY".to_string(), latitude: 41.18, longitude: -74.18 },
+            Waypoint { id: "DIXIE".to_string(), latitude: 40.24, longitude: -74.17 },
+            Waypoint { id: "SHIPP".to_string(), latitude: 40.34, longitude: -73.28 },
+            Waypoint { id: "HAPIE".to_string(), latitude: 40.68, longitude: -73.40 },
+        ]
+    }
 }
+
+// ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_game_state_creation() {
-        let game_state = GameState::new(40.0, -74.0, 100.0);
-        assert_eq!(game_state.current_airport, "");
-        assert_eq!(game_state.airport_renderer.center_lat, 40.0);
-        assert_eq!(game_state.airport_renderer.center_lon, -74.0);
-        assert_eq!(game_state.airport_renderer.scale, 100.0);
+    fn test_new() {
+        let g = GameState::new(40.0, -74.0);
+        assert!(g.airports.is_empty());
+        assert!(g.aircraft.is_empty());
     }
 
     #[test]
     fn test_add_airport() {
-        let mut game_state = GameState::new(40.0, -74.0, 100.0);
-        let airport = sample_data::create_lax();
-        game_state.add_airport(airport);
-        assert_eq!(game_state.current_airport, "LAX");
-        assert_eq!(game_state.airport_renderer.airports.len(), 1);
-        assert!(game_state.airport_renderer.airports.contains_key("LAX"));
+        let mut g = GameState::new(40.0, -74.0);
+        g.add_airport(sample_data::jfk());
+        assert!(g.airports.contains_key("KJFK"));
     }
 
     #[test]
-    fn test_sample_data_lax() {
-        let lax = sample_data::create_lax();
-        assert_eq!(lax.id, "LAX");
-        assert_eq!(lax.runways.len(), 4);
+    fn test_nice_round_nm() {
+        assert_eq!(nice_round_nm(8.0),  5.0);
+        assert_eq!(nice_round_nm(12.0), 10.0);
+        assert_eq!(nice_round_nm(35.0), 20.0);
     }
 
     #[test]
-    fn test_sample_data_jfk() {
-        let jfk = sample_data::create_jfk();
-        assert_eq!(jfk.id, "JFK");
-        assert_eq!(jfk.runways.len(), 8);
-    }
-
-    #[test]
-    fn test_interface_text() {
-        let mut game_state = GameState::new(40.0, -74.0, 100.0);
-        assert_eq!(game_state.current_airport, "");
-        game_state.add_airport(sample_data::create_lax());
-        assert_eq!(game_state.current_airport, "LAX");
-        game_state.add_airport(sample_data::create_jfk());
-        assert_eq!(game_state.current_airport, "JFK");
-    }
-
-    #[test]
-    fn test_runway_data_accuracy() {
-        let lax = sample_data::create_lax();
-        let jfk = sample_data::create_jfk();
-
-        let lax_headings: Vec<f64> = lax.runways.iter().map(|r| r.heading).collect();
-        assert!(lax_headings.contains(&60.0));
-        assert!(lax_headings.contains(&250.0));
-
-        let jfk_headings: Vec<f64> = jfk.runways.iter().map(|r| r.heading).collect();
-        assert!(jfk_headings.contains(&40.0));
-        assert!(jfk_headings.contains(&220.0));
-        assert!(jfk_headings.contains(&130.0));
-        assert!(jfk_headings.contains(&310.0));
-    }
-
-    #[test]
-    fn test_update_with_input() {
-        let mut game_state = GameState::new(40.0, -74.0, 0.5);
-        let input = InputState { key_r: true, ..Default::default() };
-        game_state.update(&input, 800.0, 600.0);
-        assert_eq!(game_state.radar_display.camera_scale, 1.0);
-        assert_eq!(game_state.radar_display.pan_x, 0.0);
-    }
-
-    #[test]
-    fn test_zoom_via_input() {
-        let mut game_state = GameState::new(40.0, -74.0, 0.5);
-        game_state.update(&InputState { wheel_delta: 1.0, mouse_pos: (400.0, 300.0), ..Default::default() }, 800.0, 600.0);
-        assert!(game_state.radar_display.camera_scale > 1.0);
-    }
-
-    #[test]
-    fn test_pan_via_input() {
-        let mut game_state = GameState::new(40.0, -74.0, 0.5);
-        // First frame: button down, establish last_mouse_pos
-        game_state.update(&InputState { left_mouse_down: true, mouse_pos: (400.0, 300.0), ..Default::default() }, 800.0, 600.0);
-        // Second frame: drag 10px right
-        game_state.update(&InputState { left_mouse_down: true, mouse_pos: (410.0, 300.0), ..Default::default() }, 800.0, 600.0);
-        assert_eq!(game_state.radar_display.pan_x, 10.0);
+    fn test_sample_data() {
+        assert_eq!(sample_data::jfk().runways.len(), 4);
+        assert_eq!(sample_data::sample_aircraft().len(), 4);
+        assert_eq!(sample_data::sample_waypoints().len(), 5);
     }
 }

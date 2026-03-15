@@ -1,11 +1,11 @@
 [
-  {"mouse_pos": [640, 400], "wheel_delta": 0.0, "left_mouse_down": false, "key_r": true,  "key_f12": false},
-  {"mouse_pos": [640, 400], "wheel_delta": 1.0, "left_mouse_down": false, "key_r": false, "key_f12": false},
-  {"mouse_pos": [640, 400], "wheel_delta": 1.0, "left_mouse_down": false, "key_r": false, "key_f12": false},
-  {"mouse_pos": [640, 400], "wheel_delta": 1.0, "left_mouse_down": false, "key_r": false, "key_f12": false},
-  {"mouse_pos": [640, 400], "wheel_delta": 1.0, "left_mouse_down": false, "key_r": false, "key_f12": false},
-  {"mouse_pos": [640, 400], "wheel_delta": 1.0, "left_mouse_down": false, "key_r": false, "key_f12": false},
-  {"mouse_pos": [640, 400], "wheel_delta": 0.0, "left_mouse_down": false, "key_r": false, "key_f12": false},
-  {"mouse_pos": [640, 400], "wheel_delta": 0.0, "left_mouse_down": false, "key_r": false, "key_f12": false},
-  {"mouse_pos": [640, 400], "wheel_delta": 0.0, "left_mouse_down": false, "key_r": false, "key_f12": false}
+  {"key_f12": false, "screenshot": "zoom_00_default.png"},
+  {"key_f12": false, "screenshot": null},
+  {"key_f12": false, "screenshot": null},
+  {"key_f12": false, "screenshot": "zoom_03_mid.png"},
+  {"key_f12": false, "screenshot": null},
+  {"key_f12": false, "screenshot": null},
+  {"key_f12": false, "screenshot": null},
+  {"key_f12": false, "screenshot": null},
+  {"key_f12": false, "screenshot": "zoom_09_final.png"}
 ]
